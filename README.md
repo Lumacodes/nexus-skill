@@ -1,90 +1,115 @@
+<div align="center">
+
 # nexus-skill
 
-**Persistent, file-isolated memory for AI coding agents** (Antigravity, Claude Code, Codex, OpenCode, Cursor).
+**Persistent, file-isolated memory for AI coding agents.**  
+*Antigravity · Claude Code · Codex · OpenCode · Cursor*
 
-Instead of your agent re-scanning your repo every morning—or leaking context from `login.py` when you switch to `billing.py`—**nexus-skill** gives any `SKILL.md`-compatible agent a local, hash-verified working set outside your git tree.
+![Skill](https://img.shields.io/badge/format-SKILL.md-2aa198?style=flat-square)
+![Tests](https://img.shields.io/badge/tests-7%2F7%20passing-859900?style=flat-square)
+![Token Reduction](https://img.shields.io/badge/context-99.1%25%20smaller-268bd2?style=flat-square)
+![License](https://img.shields.io/badge/license-MIT-586e75?style=flat-square)
 
-> Built primarily as an **Agent Skill** (`skills/nexus/SKILL.md`), with an optional **Neovim reference engine** (`nvim/lua/nexus`) that automates SHA-256 caching, dependency graphs, and live prompt injection.
+[How it works](#how-it-works) · [Benchmarks](#benchmarks) · [Isolation](#isolation) · [Install](#install) · [Verify](#verify)
+
+</div>
 
 ---
 
-## How it works at a glance
+Coding agents forget your repo overnight and mix context between unrelated files during long sessions. **nexus-skill** fixes both: it gives your agent a local, `SHA-256`-verified working set stored outside your git repo.
+
+| Without NEXUS | With NEXUS |
+| --- | --- |
+| Re-scans directories and re-reads files every session | Loads a 40-line project index + verified file notes (`42.33 ms`) |
+| Carries stale symbols from `login.py` into `billing.py` | Scopes prompts strictly to the active file + 1-hop imports |
+| Invalidates everything—or nothing—after an edit | Hashes files locally (`SHA-256`) and flags only affected dependents |
+
+---
+
+## How it works
 
 ```mermaid
 flowchart LR
-    A["New session / prompt"] --> B["SENTINEL: verify repo ID"]
-    B --> C["REFLEX: load 40-line index + checkpoint"]
-    C --> D{"SHA-256 match?"}
-    D -- "Unchanged" --> E["Reuse cached file note (0 tokens)"]
-    D -- "Changed" --> F["JANUS: refresh only changed file"]
-    F --> G["Mark 1-hop dependents stale only if exports changed"]
-    E --> H["PRISM: inject active file + 1-hop deps (~210 tokens)"]
+    A["Prompt / New Session"] --> B["SENTINEL: Verify Repo ID"]
+    B --> C["REFLEX: Load Index + Checkpoint"]
+    C --> D{"SHA-256 Match?"}
+    D -- "Yes (unchanged)" --> E["Reuse Cached Note (0 tokens)"]
+    D -- "No (modified)" --> F["JANUS: Refresh Active File"]
+    F --> G["Flag 1-Hop Dependents Only if Exports Changed"]
+    E --> H["PRISM: Inject Minimal Working Set (~210 tokens)"]
     G --> H
 ```
 
-## Token usage: Without NEXUS vs. With NEXUS
+1. **Identify**: Hash the canonical workspace root and git remote so two folders with the same name never share memory.
+2. **Validate**: Compare each relevant file's `SHA-256` hash against its cached note. Unchanged files skip re-reading.
+3. **Scope**: Inject only the project index, last checkpoint, active file note, and direct 1-hop dependencies.
 
-Measured on a 20-file Python project (`2,280` lines, `91,640` bytes):
+---
+
+## Benchmarks
+
+Measured locally in headless Neovim (`0.12.6`, macOS `x86_64`) against a 20-file Python project (`2,280` lines, `91,640` bytes: `auth.py -> session.py -> db.py` plus `17` independent route files):
 
 ```mermaid
 xychart-beta
-    title "Prompt context size on warm session (estimated tokens)"
-    x-axis ["Full repo read (baseline)", "NEXUS 4-file suite", "NEXUS 20-file working set"]
+    title "Prompt context size on warm open (estimated tokens)"
+    x-axis ["Full repo baseline", "NEXUS 4-file suite", "NEXUS 20-file repo"]
     y-axis "Tokens" 0 --> 24000
     bar [22910, 245, 210]
 ```
 
-| Scenario | Without NEXUS | With NEXUS | Reduction |
+| Metric | Baseline (raw files) | NEXUS | Result |
 | --- | --- | --- | --- |
 | Warm start on `auth.py` (20-file repo) | `~22,910` tokens | `~210` tokens | **99.1% fewer (`109x` smaller)** |
 | Built-in 4-file suite (`Tests A–G`) | `~5,598` tokens | `~241` cached / `~245` prompt | **95.6% fewer** |
-| Warm retrieval latency | — | `42.33 ms` | Local SHA-256 + JSON lookup |
-| Cold index (20 files) | — | `1,230.18 ms` | `0` LLM tokens |
+| Warm retrieval time | — | `42.33 ms` | Local lookup + `SHA-256` check |
+| Cold 20-file index | — | `1,230.18 ms` | `0` LLM tokens |
+| Export change in `session.py` | Re-scan or guess | `auth.py` marked stale; `17` routes stay `VALID` | **0 false invalidations** |
 
-*Token estimates use `chars / 4` against raw source bytes vs. the exact `prompt_block` output.*
+> Token estimates use `chars / 4` against actual raw source bytes vs. the exact `prompt_block` string NEXUS generates.
 
 ---
 
-## Selective invalidation & zero cross-file bleed
-
-When you change an exported function in `session.py`, NEXUS marks **only** its direct importer (`auth.py`) as needing re-validation. Unrelated files never enter the prompt or get invalidated:
+## Isolation
 
 ```mermaid
 flowchart TD
-    S["session.py (export changed)"] -->|"direct importer"| A["auth.py -> marked NEEDS_VALIDATION"]
-    S -.->|"no dependency edge"| R1["route_1.py .. route_17.py -> stay VALID (0 rescans)"]
+    S["session.py (export added)"] -->|"direct importer"| A["auth.py -> NEEDS_VALIDATION"]
+    S -.->|"unrelated module"| R["route_1.py .. route_17.py -> VALID (untouched)"]
 ```
 
-And every project gets its own isolated namespace keyed by `sha256(realpath + git remote)`:
+<details>
+<summary><strong>Storage layout &amp; 4 memory tiers (stored outside git)</strong></summary>
+
+Every repository gets an independent directory keyed by `sha256(realpath + git remote)`:
 
 ```text
 ~/.local/share/nvim/nexus/
 ├── app-53925ffd4fc2/           # ~/work/org1/app
-│   ├── index.md                # Tier 1: <= 40 lines (stack, dirs, commands)
+│   ├── index.md                # Tier 1: <= 40 lines (languages, dirs, commands)
+│   ├── files/*.json            # Tier 2: SHA-256 hash, exports, 1-hop deps
+│   ├── decisions.md            # Tier 3: architectural notes (optional)
 │   ├── continuity.md           # Tier 4: <= 30 lines (task, modified, next step)
-│   ├── graph.json              # 1-hop import/export edges
-│   ├── metrics.json            # Baseline vs. NEXUS token ledger
-│   └── files/*.json            # Tier 2: SHA-256 hash + exports per file
-└── app-e3a0b28c1254/           # ~/work/org2/app (same folder name, completely isolated)
+│   ├── graph.json              # Forward & reverse dependency edges
+│   └── metrics.json            # Baseline vs. NEXUS token accounting
+└── app-e3a0b28c1254/           # ~/work/org2/app (same folder name, separate store)
 ```
 
----
-
-## Architecture
-
-| Component | Purpose |
+| Subsystem | Responsibility |
 | --- | --- |
-| **SENTINEL** | Verifies canonical repo root + git remote so same-named folders never collide |
-| **HIPPOCAMPUS** | Maintains 4 compact memory tiers outside your project's git working tree |
-| **JANUS** | Computes `SHA-256` hashes and extracts imports/exports statically (Lua, Python, JS/TS, Rust, Go) |
-| **CORTEX / PRISM** | Builds the minimal active-file + 1-hop working set and tracks token savings |
-| **ECHO** | Saves short session checkpoints (`continuity.md`) instead of replaying chat history |
+| **SENTINEL** | Canonical project identity and workspace boundary checks |
+| **HIPPOCAMPUS** | 4-tier persistent store outside your repo's git working tree |
+| **JANUS** | `SHA-256` validation and static import/export parsing (Lua, Python, JS/TS, Rust, Go) |
+| **CORTEX / PRISM** | Active-file + 1-hop dependency working-set assembly and token accounting |
+| **ECHO** | Compact session checkpoints instead of replaying full chat logs |
+
+</details>
 
 ---
 
 ## Install
 
-### For AI Coding Agents (Antigravity, Claude Code, Codex, OpenCode)
+### Agent Skill (`SKILL.md`)
 
 ```sh
 git clone https://github.com/Lumacodes/nexus-skill.git
@@ -92,17 +117,18 @@ cd nexus-skill
 ./install.sh --skill
 ```
 
-This installs [skills/nexus/SKILL.md](./skills/nexus/SKILL.md) into detected agent skill folders (`~/.gemini/config/skills`, `~/.claude/skills`, `~/.agents/skills`).
+Installs [skills/nexus/SKILL.md](./skills/nexus/SKILL.md) into detected agent skill directories (`~/.gemini/config/skills`, `~/.claude/skills`, `~/.agents/skills`).
 
-### Optional: Neovim Automation Engine
+<details>
+<summary><strong>Optional: Neovim automation engine (&gt;= 0.10)</strong></summary>
 
-If you use Neovim (`>= 0.10`), install both the skill and the Lua automation engine (`BufWritePost` hashing, `:Nexus` inspector, and `Tests A–G`):
+Install both the skill and the Lua automation engine (`BufWritePost` hashing, `:Nexus` inspector, and `Tests A–G`):
 
 ```sh
 ./install.sh --all
 ```
 
-Enable in `init.lua`:
+Add to `init.lua`:
 
 ```lua
 require("nexus").setup()
@@ -112,20 +138,26 @@ local bundle = require("nexus").get_prompt_bundle()
 -- bundle.prompt_block
 ```
 
-Commands: `:Nexus` (inspector), `:Nexus sync` (refresh index + active file), `:Nexus checkpoint` (save task state), `:Nexus test` (run Tests A–G).
+Commands: `:Nexus` (inspector), `:Nexus sync` (refresh index + active file), `:Nexus checkpoint` (save task state), `:Nexus test` (run `Tests A–G`).
+
+</details>
 
 ---
 
 ## Verify
 
-Run the 7-test suite (`Tests A–G`: persistence, unchanged reuse, targeted refresh, selective invalidation, project isolation, checkpoint recovery, token efficiency) directly from your terminal:
+Run the 7-test suite (`Tests A–G`) directly from your terminal—no Neovim config changes required:
 
 ```sh
 nvim --headless -u NONE -c 'set rtp+=./nvim' -c 'lua local ok=require("nexus.tests").run(); if not ok then os.exit(1) end' -c 'qa!'
 ```
 
-Observed run: `7 / 7` passing in `722.7 ms`.
+Observed run: `7 / 7` passing in `722.7 ms` (persistence, unchanged hash reuse, targeted refresh, selective invalidation, same-name repo isolation, checkpoint recovery, token efficiency).
 
-## License
+---
 
-MIT — [LICENSE](./LICENSE)
+<div align="center">
+
+MIT · [LICENSE](./LICENSE) · Built by [.subha](https://github.com/Lumacodes)
+
+</div>
