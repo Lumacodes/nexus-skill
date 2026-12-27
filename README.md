@@ -16,13 +16,13 @@
 
 ---
 
-Coding agents forget your repo overnight and mix context between unrelated files during long sessions. **nexus-skill** fixes both: it gives your agent a local, `SHA-256`-verified working set stored outside your git repo.
+Coding agents fail at context in three predictable ways:
 
-| Without NEXUS | With NEXUS |
-| --- | --- |
-| Re-scans directories and re-reads files every session | Loads a 40-line project index + verified file notes (`42.33 ms`) |
-| Carries stale symbols from `login.py` into `billing.py` | Scopes prompts strictly to the active file + 1-hop imports |
-| Invalidates everything—or nothing—after an edit | Hashes files locally (`SHA-256`) and flags only affected dependents |
+| Problem | What actually happens | How NEXUS fixes it |
+| --- | --- | --- |
+| **New session tomorrow** | Context starts empty—so the agent burns tokens re-scanning directories and re-reading files | Loads a 40-line project index + cached file notes (`42.33 ms`, `0` LLM scan tokens) |
+| **Switching files in a long chat** | Old symbols stay in the prompt—bloating token count and bleeding into unrelated files | Isolates prompts strictly to the active file + 1-hop imports (`SHA-256` verified) |
+| **Re-analyzing after a small edit** | Editing 1 line in a 400-line file forces the agent to re-read the entire file | Extracts only the changed `git diff` hunk (`~178` vs `~1,948` tokens, **90.9% fewer**) |
 
 ---
 
@@ -61,6 +61,7 @@ xychart-beta
 | Metric | Baseline (raw files) | NEXUS | Result |
 | --- | --- | --- | --- |
 | Warm start on `auth.py` (20-file repo) | `~22,910` tokens | `~210` tokens | **99.1% fewer (`109x` smaller)** |
+| Re-analyze 400-line file after 1-line edit | `~1,948` tokens (full reread) | `~178` tokens (`changed_hunk` diff) | **90.9% fewer** |
 | Built-in 4-file suite (`Tests A–G`) | `~5,598` tokens | `~241` cached / `~245` prompt | **95.6% fewer** |
 | Warm retrieval time | — | `42.33 ms` | Local lookup + `SHA-256` check |
 | Cold 20-file index | — | `1,230.18 ms` | `0` LLM tokens |

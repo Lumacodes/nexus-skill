@@ -265,10 +265,29 @@ function M.validate_or_refresh_file(identity, abs_path)
 	end
 
 	local commit = ""
+	local diff_excerpt = ""
 	if identity.is_git then
 		local c = vim.fn.system({ "git", "-C", identity.root, "rev-parse", "--short", "HEAD" })
 		if vim.v.shell_error == 0 then
 			commit = vim.trim(c)
+		end
+		if existing then
+			local base_ref = (existing.commit and existing.commit ~= "" and existing.commit ~= commit) and existing.commit
+				or "HEAD"
+			local d = vim.fn.systemlist({ "git", "-C", identity.root, "diff", "-U2", base_ref, "--", rel })
+			if vim.v.shell_error == 0 and #d > 0 then
+				-- Keep only compact hunk lines (max 18 lines) so re-analysis stays cheap
+				local hunks = {}
+				for _, dl in ipairs(d) do
+					if dl:match("^@@") or dl:match("^[+-][^+-]") then
+						table.insert(hunks, dl)
+						if #hunks >= 18 then
+							break
+						end
+					end
+				end
+				diff_excerpt = table.concat(hunks, "\n")
+			end
 		end
 	end
 
@@ -283,6 +302,7 @@ function M.validate_or_refresh_file(identity, abs_path)
 		exports = parsed.exports,
 		imports = parsed.imports,
 		deps = resolved_deps,
+		diff_excerpt = diff_excerpt ~= "" and diff_excerpt or nil,
 		needs_validation = false,
 		updated_at = os.date("!%Y-%m-%dT%H:%M:%SZ"),
 	}
@@ -319,6 +339,9 @@ function M.format_file_note(note)
 		table.insert(out, "status: NEEDS_VALIDATION (" .. (note.stale_reason or "dependency changed") .. ")")
 	else
 		table.insert(out, "status: VALID")
+	end
+	if note.diff_excerpt and note.diff_excerpt ~= "" then
+		table.insert(out, "changed_hunk:\n" .. note.diff_excerpt)
 	end
 	return table.concat(out, "\n")
 end
